@@ -13,6 +13,85 @@ import schemas
 from auth_utils import get_current_user, CurrentUser, RoleChecker
 from websocket_manager import broadcast_event
 from routers.inventory import check_and_create_low_stock_pr
+import material_utils
+
+
+def group_production_requirements(reqs: List[models.ProductionMaterialRequirement]) -> List[schemas.ProductionMaterialRequirementOut]:
+    """Group production material requirements by normalized (material_name, specification, unit)."""
+    groups = {}
+
+    for r in reqs:
+        spec = (r.specification or "").strip()
+        name = (r.material_name or "").strip()
+        desc = (r.material_description or "").strip()
+
+        if not spec and desc:
+            p_name, p_spec = material_utils.parse_material_desc(desc)
+            if p_spec:
+                spec = p_spec
+            if not name:
+                name = p_name
+        elif not name and desc:
+            name = desc
+
+        unit = r.unit or "Pcs"
+        norm_key = material_utils.get_material_identity_key(name, spec, unit)
+
+        if norm_key not in groups:
+            groups[norm_key] = {
+                "id": r.id,
+                "production_order_id": r.production_order_id,
+                "material_id": r.material_id or "",
+                "material_name": name,
+                "specification": spec,
+                "material_description": desc or (f"{spec} {name}".strip() if spec else name),
+                "required_qty": 0.0,
+                "reserved_qty": 0.0,
+                "deducted_qty": 0.0,
+                "prepared_qty": 0.0,
+                "unit": unit,
+                "status": r.status or "Reserved",
+                "created_at": r.created_at or 0,
+                "underlying_ids": []
+            }
+
+        g = groups[norm_key]
+        g["required_qty"] += float(r.required_qty or 0.0)
+        g["reserved_qty"] += float(r.reserved_qty or 0.0)
+        g["deducted_qty"] += float(r.deducted_qty or 0.0)
+        g["prepared_qty"] += float(r.prepared_qty or 0.0)
+        g["underlying_ids"].append(r.id)
+
+    result = []
+    for g in groups.values():
+        req_qty = g["required_qty"]
+        prep_qty = min(req_qty, g["prepared_qty"])
+        if prep_qty == 0:
+            mfg_status = "Pending"
+        elif prep_qty < req_qty:
+            mfg_status = "In Progress"
+        else:
+            mfg_status = "Completed"
+
+        out = schemas.ProductionMaterialRequirementOut(
+            id=g["id"],
+            production_order_id=g["production_order_id"],
+            material_id=g["material_id"],
+            material_name=g["material_name"],
+            specification=g["specification"],
+            material_description=g["material_description"],
+            required_qty=req_qty,
+            reserved_qty=g["reserved_qty"],
+            deducted_qty=g["deducted_qty"],
+            prepared_qty=prep_qty,
+            unit=g["unit"],
+            status=g["status"],
+            manufacturing_status=mfg_status,
+            created_at=g["created_at"]
+        )
+        result.append(out)
+
+    return result
 
 router = APIRouter(
     prefix="/factory",
@@ -170,8 +249,8 @@ def generate_production_order_from_quotation(db: Session, quotation_id: str) -> 
         )
         db.add(stage_record)
 
-    # Auto calculate free-text manufacturing materials
-    materials_needed = {} # normalized_description: { "desc": ..., "qty": ..., "unit": ... }
+    # Auto calculate manufacturing materials with identity normalization & master matching
+    materials_needed = {}  # norm_key: { "material_id", "material_name", "specification", "desc", "qty", "unit" }
     
     for item in raw_items:
         qty = float(item.get("qty", item.get("quantity", 1)))
@@ -185,35 +264,68 @@ def generate_production_order_from_quotation(db: Session, quotation_id: str) -> 
                 mats = json.loads(product.manufacturing_materials_json)
                 for mat in mats:
                     desc = str(mat.get("description", "")).strip()
-                    if not desc:
-                        continue
-                    mat_qty = float(mat.get("qty", mat.get("quantity", 0))) * qty
-                    mat_unit = mat.get("unit", "")
+                    spec = str(mat.get("specification", "")).strip()
+                    mat_unit = str(mat.get("unit", "")).strip() or "Pcs"
+                    mat_id = str(mat.get("material_id", "")).strip()
                     
-                    norm_desc = desc.lower()
-                    if norm_desc in materials_needed:
-                        materials_needed[norm_desc]["qty"] += mat_qty
+                    if not desc and not spec:
+                        continue
+
+                    # If spec not explicitly separated, parse from desc
+                    if not spec and desc:
+                        p_name, p_spec = material_utils.parse_material_desc(desc)
+                        m_name = p_name
+                        m_spec = p_spec
                     else:
-                        materials_needed[norm_desc] = {
-                            "desc": desc,
+                        m_name = desc
+                        m_spec = spec
+
+                    # Match with Material Master if exists
+                    norm_key = material_utils.get_material_identity_key(m_name, m_spec, mat_unit)
+                    master_mat = None
+                    if mat_id:
+                        master_mat = db.query(models.RawMaterial).filter(models.RawMaterial.id == mat_id).first()
+                    if not master_mat:
+                        master_mat = db.query(models.RawMaterial).filter(models.RawMaterial.normalized_identity == norm_key).first()
+
+                    if master_mat:
+                        m_name = master_mat.name
+                        m_spec = master_mat.specification or m_spec
+                        mat_unit = master_mat.unit or mat_unit
+                        mat_id = master_mat.id
+                        norm_key = master_mat.normalized_identity or material_utils.get_material_identity_key(m_name, m_spec, mat_unit)
+
+                    mat_qty = float(mat.get("qty", mat.get("quantity", 0))) * qty
+
+                    if norm_key in materials_needed:
+                        materials_needed[norm_key]["qty"] += mat_qty
+                    else:
+                        materials_needed[norm_key] = {
+                            "material_id": mat_id,
+                            "material_name": m_name,
+                            "specification": m_spec,
+                            "desc": desc or (f"{m_spec} {m_name}".strip() if m_spec else m_name),
                             "qty": mat_qty,
                             "unit": mat_unit
                         }
-            except Exception as e:
+            except Exception:
                 pass
 
-    for norm_desc, mat_data in materials_needed.items():
+    for norm_key, mat_data in materials_needed.items():
         m_req = models.ProductionMaterialRequirement(
             id=str(uuid.uuid4()),
             production_order_id=po.id,
-            material_id="",
-            material_name=mat_data["desc"],
+            material_id=mat_data["material_id"] or "",
+            material_name=mat_data["material_name"],
+            specification=mat_data["specification"] or "",
             material_description=mat_data["desc"],
             required_qty=mat_data["qty"],
+            prepared_qty=0.0,
             reserved_qty=0.0,
             deducted_qty=0.0,
             unit=mat_data["unit"] or "Pcs",
             status="Reserved",
+            manufacturing_status="Pending",
             created_at=now_ms
         )
         db.add(m_req)
@@ -339,7 +451,7 @@ def build_production_order_out(db: Session, po: models.ProductionOrder) -> schem
     out.stages = [schemas.ProductionStatusHistoryOut.model_validate(s) for s in stages]
     out.notes = [schemas.ProductionNoteOut.model_validate(n) for n in notes]
     out.attachments = [schemas.ProductionAttachmentOut.model_validate(a) for a in atts]
-    out.material_requirements = [schemas.ProductionMaterialRequirementOut.model_validate(r) for r in reqs]
+    out.material_requirements = group_production_requirements(reqs)
     return out
 
 
@@ -710,64 +822,94 @@ def update_material_progress(
     current_user: CurrentUser = Depends(get_current_user)
 ):
     """
-    Factory worker records manufacturing progress for a specific material.
-    - prepared_qty must be between 0 and required_qty.
-    - manufacturing_status is determined by the backend (never trusted from frontend).
-    - Inventory fields (reserved_qty, deducted_qty, status) remain UNTOUCHED.
+    Factory worker records manufacturing progress for a specific material group.
+    - prepared_qty must be between 0 and total required_qty for the group.
+    - manufacturing_status is determined by the backend.
+    - Syncs progress across underlying snapshot rows safely.
     """
-    # Verify production order exists
     po = db.query(models.ProductionOrder).filter(models.ProductionOrder.id == order_id).first()
     if not po:
         raise HTTPException(status_code=404, detail="Production order not found")
 
-    # Verify the material requirement belongs to this order
-    req = db.query(models.ProductionMaterialRequirement).filter(
-        models.ProductionMaterialRequirement.id == material_id,
+    all_order_reqs = db.query(models.ProductionMaterialRequirement).filter(
         models.ProductionMaterialRequirement.production_order_id == order_id
-    ).first()
+    ).order_by(models.ProductionMaterialRequirement.created_at.asc(), models.ProductionMaterialRequirement.id.asc()).all()
+
+    # Find the target requirement or group matching material_id
+    req = None
+    for r in all_order_reqs:
+        if r.id == material_id or r.material_id == material_id:
+            req = r
+            break
+
     if not req:
         raise HTTPException(status_code=404, detail="Material requirement not found for this order")
 
-    prepared = payload.prepared_qty
+    # Determine canonical identity of target requirement
+    target_name = (req.material_name or "").strip()
+    target_spec = (req.specification or "").strip()
+    if not target_spec and req.material_description:
+        _, p_spec = material_utils.parse_material_desc(req.material_description)
+        target_spec = p_spec
+    target_key = material_utils.get_material_identity_key(target_name, target_spec, req.unit or "Pcs")
 
-    # Validate: cannot exceed required_qty
-    if prepared > req.required_qty:
+    group_reqs = []
+    for r in all_order_reqs:
+        r_spec = (r.specification or "").strip()
+        r_name = (r.material_name or "").strip()
+        if not r_spec and r.material_description:
+            _, p_s = material_utils.parse_material_desc(r.material_description)
+            r_spec = p_s
+        r_key = material_utils.get_material_identity_key(r_name, r_spec, r.unit or "Pcs")
+        if r_key == target_key or r.id == material_id:
+            group_reqs.append(r)
+
+    total_required = sum(float(r.required_qty or 0.0) for r in group_reqs)
+    prepared = float(payload.prepared_qty)
+
+    if prepared > total_required:
         raise HTTPException(
             status_code=400,
-            detail=f"prepared_qty ({prepared}) cannot exceed required_qty ({req.required_qty})"
+            detail=f"prepared_qty ({prepared}) cannot exceed required_qty ({total_required})"
         )
 
-    # Apply update
-    req.prepared_qty = prepared
-
-    # Determine manufacturing_status from backend — never trust frontend
-    if prepared == 0:
-        req.manufacturing_status = "Pending"
-    elif prepared < req.required_qty:
-        req.manufacturing_status = "In Progress"
-    else:
-        req.manufacturing_status = "Completed"
+    # Distribute prepared quantity across underlying records in this group
+    remaining_to_allocate = prepared
+    for r in group_reqs:
+        r_req = float(r.required_qty or 0.0)
+        alloc = min(r_req, remaining_to_allocate)
+        r.prepared_qty = alloc
+        if alloc == 0:
+            r.manufacturing_status = "Pending"
+        elif alloc < r_req:
+            r.manufacturing_status = "In Progress"
+        else:
+            r.manufacturing_status = "Completed"
+        remaining_to_allocate -= alloc
 
     po.updated_at = int(time.time() * 1000)
     db.commit()
-    db.refresh(req)
 
-    # Broadcast update — WebSocket failure must not block DB commit
+    grouped_list = group_production_requirements(group_reqs)
+    out = grouped_list[0] if grouped_list else schemas.ProductionMaterialRequirementOut.model_validate(req)
+
+    # Broadcast WebSocket update
     try:
         broadcast_event("material_progress_updated", {
             "production_order_id": order_id,
             "production_number": po.production_number,
-            "material_id": material_id,
-            "material_name": req.material_name,
-            "required_qty": req.required_qty,
-            "prepared_qty": req.prepared_qty,
-            "remaining_qty": max(0.0, float(req.required_qty or 0.0) - float(req.prepared_qty or 0.0)),
-            "manufacturing_status": req.manufacturing_status
+            "material_id": out.id,
+            "material_name": out.material_name,
+            "specification": out.specification,
+            "required_qty": out.required_qty,
+            "prepared_qty": out.prepared_qty,
+            "remaining_qty": max(0.0, float(out.required_qty or 0.0) - float(out.prepared_qty or 0.0)),
+            "manufacturing_status": out.manufacturing_status
         })
     except Exception:
-        pass  # WebSocket is for notification only; DB update already committed
+        pass
 
-    return schemas.ProductionMaterialRequirementOut.model_validate(req)
+    return out
 
 
 @router.post("/orders/{order_id}/complete_production", response_model=schemas.ProductionOrderOut)
@@ -778,7 +920,7 @@ def complete_production_order(
 ):
     """
     Mark a production order as Completed.
-    Backend enforces that ALL material requirements must have manufacturing_status == 'Completed'.
+    Backend enforces that ALL grouped material requirements must have manufacturing_status == 'Completed'.
     If any material is not completed, the request is rejected with a business error.
     """
     po = db.query(models.ProductionOrder).filter(models.ProductionOrder.id == order_id).first()
@@ -788,16 +930,19 @@ def complete_production_order(
     if po.status == "Completed":
         raise HTTPException(status_code=400, detail="Production order is already completed")
 
-    # Fetch ALL material requirements for this order
+    # Fetch ALL material requirements for this order and group them
     reqs = db.query(models.ProductionMaterialRequirement).filter(
         models.ProductionMaterialRequirement.production_order_id == order_id
     ).all()
 
-    # Backend enforces: every material must be completed
-    if reqs:
+    grouped_reqs = group_production_requirements(reqs)
+
+    # Backend enforces: every grouped material must be completed
+    if grouped_reqs:
         incomplete = [
-            r.material_name for r in reqs
-            if r.manufacturing_status != "Completed"
+            f"{g.specification} {g.material_name}".strip() if g.specification else g.material_name
+            for g in grouped_reqs
+            if g.manufacturing_status != "Completed" or (g.prepared_qty < g.required_qty)
         ]
         if incomplete:
             raise HTTPException(

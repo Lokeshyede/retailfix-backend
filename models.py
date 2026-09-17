@@ -802,14 +802,18 @@ class ProductionAttachment(Base):
 # ── INVENTORY & RAW MATERIAL ERP MODELS ──────────────────────────────────────
 
 class RawMaterial(Base):
-    """Raw material stock inventory item."""
+    """Raw material stock inventory item and Factory Material Master."""
     __tablename__ = "raw_materials"
 
     id = Column(String, primary_key=True, index=True)
     material_code = Column(String, nullable=False, unique=True, index=True)  # RM-CRS-001
-    name = Column(String, nullable=False, index=True)  # CR Sheet, MS Pipe, Angle, Shelf, Nut Bolt, Paint, Powder, Plastic Leveler, Accessories
-    category = Column(String, default="General", index=True)  # Sheet Metal | Pipe & Tube | Hardware | Coating & Paint | Accessories
+    name = Column(String, nullable=False, index=True)  # Material Name e.g. Shelf, Bracket, CR Sheet
+    specification = Column(String, default="", nullable=False)  # Dimension / spec e.g. 18" x 36", 15"
+    description = Column(Text, default="", nullable=False)
+    category = Column(String, default="General", index=True)  # Sheet Metal | Pipe & Tube | Hardware | Coating & Paint | Accessories | Components
     unit = Column(String, default="Pcs")  # Sheet | Meter | Kg | Pcs | Box | Liter
+    is_active = Column(Boolean, default=True, nullable=False)
+    normalized_identity = Column(String(500), default="", nullable=True, index=True)
     current_stock = Column(Float, default=0.0)
     reserved_stock = Column(Float, default=0.0)
     minimum_level = Column(Float, default=10.0)
@@ -819,6 +823,14 @@ class RawMaterial(Base):
     created_at = Column(BigInteger, default=0)
     updated_at = Column(BigInteger, default=0)
 
+    @property
+    def material_name(self):
+        return self.name
+
+    @material_name.setter
+    def material_name(self, value):
+        self.name = value
+
 
 class ProductionMaterialRequirement(Base):
     """Calculated raw material requirements for a production order."""
@@ -826,8 +838,9 @@ class ProductionMaterialRequirement(Base):
 
     id = Column(String, primary_key=True, index=True)
     production_order_id = Column(String, nullable=False, index=True)
-    material_id = Column(String, nullable=False, index=True)
+    material_id = Column(String, nullable=True, index=True)
     material_name = Column(String, nullable=False)
+    specification = Column(String, default="", nullable=False)
     material_description = Column(Text, default="")
     required_qty = Column(Float, default=0.0)
     reserved_qty = Column(Float, default=0.0)

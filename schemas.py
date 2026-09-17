@@ -818,10 +818,13 @@ class ProductionDashboardKPIs(BaseModel):
 # ─── INVENTORY & RAW MATERIAL SCHEMAS ───────────────────────────────────────
 
 class RawMaterialBase(BaseModel):
-    material_code: str
+    material_code: Optional[str] = ""
     name: str
+    specification: Optional[str] = ""
+    description: Optional[str] = ""
     category: Optional[str] = "General"
     unit: Optional[str] = "Pcs"
+    is_active: Optional[bool] = True
     current_stock: float = 0.0
     reserved_stock: float = 0.0
     minimum_level: float = 10.0
@@ -834,8 +837,11 @@ class RawMaterialCreate(RawMaterialBase):
 
 class RawMaterialUpdate(BaseModel):
     name: Optional[str] = None
+    specification: Optional[str] = None
+    description: Optional[str] = None
     category: Optional[str] = None
     unit: Optional[str] = None
+    is_active: Optional[bool] = None
     current_stock: Optional[float] = None
     minimum_level: Optional[float] = None
     reorder_quantity: Optional[float] = None
@@ -844,17 +850,52 @@ class RawMaterialUpdate(BaseModel):
 
 class RawMaterialOut(RawMaterialBase):
     id: str
+    material_name: Optional[str] = None
     created_at: int
     updated_at: int
     available_stock: Optional[float] = 0.0
     is_low_stock: Optional[bool] = False
+    usage_count: Optional[int] = 0
+    model_config = {"from_attributes": True}
+
+# ─── FACTORY MATERIAL MASTER SCHEMAS (ADMIN) ───────────────────────────────
+
+class MaterialMasterCreate(BaseModel):
+    material_name: str
+    specification: Optional[str] = ""
+    unit: str
+    description: Optional[str] = ""
+    is_active: Optional[bool] = True
+    category: Optional[str] = "Components"
+
+class MaterialMasterUpdate(BaseModel):
+    material_name: Optional[str] = None
+    specification: Optional[str] = None
+    unit: Optional[str] = None
+    description: Optional[str] = None
+    is_active: Optional[bool] = None
+    category: Optional[str] = None
+
+class MaterialMasterOut(BaseModel):
+    id: str
+    material_name: str
+    specification: Optional[str] = ""
+    unit: str
+    description: Optional[str] = ""
+    is_active: bool = True
+    category: Optional[str] = "Components"
+    material_code: Optional[str] = ""
+    usage_count: Optional[int] = 0
+    created_at: int
+    updated_at: int
     model_config = {"from_attributes": True}
 
 class ProductionMaterialRequirementOut(BaseModel):
     id: str
     production_order_id: str
-    material_id: str
+    material_id: Optional[str] = ""
     material_name: str
+    specification: Optional[str] = ""
     material_description: Optional[str] = ""
     required_qty: float
     reserved_qty: float
