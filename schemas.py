@@ -925,6 +925,39 @@ class MaterialProgressUpdate(BaseModel):
             raise ValueError("prepared_qty must be non-negative")
         return v
 
+
+class OrderMaterialCreate(BaseModel):
+    """Input schema for adding a material requirement directly inside a production order."""
+    material_id: Optional[str] = ""
+    material_name: str
+    specification: Optional[str] = ""
+    unit: Optional[str] = "Pcs"
+    required_qty: float
+    material_description: Optional[str] = ""
+
+    @field_validator("required_qty")
+    @classmethod
+    def validate_required_qty(cls, v):
+        if v <= 0:
+            raise ValueError("required_qty must be greater than 0")
+        return v
+
+
+class OrderMaterialUpdate(BaseModel):
+    """Input schema for editing a material requirement inside a production order."""
+    material_name: Optional[str] = None
+    specification: Optional[str] = None
+    unit: Optional[str] = None
+    required_qty: Optional[float] = None
+    material_description: Optional[str] = None
+
+    @field_validator("required_qty")
+    @classmethod
+    def validate_required_qty(cls, v):
+        if v is not None and v <= 0:
+            raise ValueError("required_qty must be greater than 0")
+        return v
+
 class InventoryTransactionOut(BaseModel):
     id: str
     material_id: str

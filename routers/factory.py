@@ -812,6 +812,378 @@ def add_production_attachment(
     return build_production_order_out(db, po)
 
 
+FINALIZED_ORDER_STATUSES = ["Ready for Dispatch", "Ready to Dispatch", "Completed", "Dispatched"]
+
+
+@router.get("/orders/{order_id}/materials", response_model=List[schemas.ProductionMaterialRequirementOut])
+def get_order_materials(
+    order_id: str,
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(get_current_user)
+):
+    """Fetch grouped material requirements for a specific production order."""
+    po = db.query(models.ProductionOrder).filter(models.ProductionOrder.id == order_id).first()
+    if not po:
+        raise HTTPException(status_code=404, detail="Production order not found")
+    reqs = db.query(models.ProductionMaterialRequirement).filter(
+        models.ProductionMaterialRequirement.production_order_id == order_id
+    ).order_by(models.ProductionMaterialRequirement.created_at.asc()).all()
+    return group_production_requirements(reqs)
+
+
+@router.post("/orders/{order_id}/materials", response_model=schemas.ProductionMaterialRequirementOut)
+def add_order_material(
+    order_id: str,
+    payload: schemas.OrderMaterialCreate,
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(RoleChecker(["admin"]))
+):
+    """
+    Admin adds a material requirement directly inside a production order.
+    - If order is finalized (Ready to Dispatch / Completed / Dispatched), modification is blocked.
+    - If material with identical canonical identity exists, merges required quantity.
+    - If distinct specification or name, creates a new distinct requirement.
+    - Transactionally recalculates status, updates production order, broadcasts WebSocket.
+    """
+    po = db.query(models.ProductionOrder).filter(models.ProductionOrder.id == order_id).first()
+    if not po:
+        raise HTTPException(status_code=404, detail="Production order not found")
+
+    if po.status in FINALIZED_ORDER_STATUSES:
+        raise HTTPException(status_code=400, detail="This production order is finalized and cannot be modified.")
+
+    name = payload.material_name.strip()
+    spec = (payload.specification or "").strip()
+    unit = payload.unit or "Pcs"
+    desc = payload.material_description.strip() if payload.material_description else ""
+    if not desc:
+        desc = f"{spec} {name}".strip() if spec else name
+
+    target_key = material_utils.get_material_identity_key(name, spec, unit)
+
+    all_order_reqs = db.query(models.ProductionMaterialRequirement).filter(
+        models.ProductionMaterialRequirement.production_order_id == order_id
+    ).all()
+
+    # Check for matching canonical identity group
+    matching_req = None
+    for r in all_order_reqs:
+        r_spec = (r.specification or "").strip()
+        r_name = (r.material_name or "").strip()
+        if not r_spec and r.material_description:
+            _, p_s = material_utils.parse_material_desc(r.material_description)
+            r_spec = p_s
+        r_key = material_utils.get_material_identity_key(r_name, r_spec, r.unit or "Pcs")
+        if r_key == target_key:
+            matching_req = r
+            break
+
+    now_ms = int(time.time() * 1000)
+
+    if matching_req:
+        matching_req.required_qty = float(matching_req.required_qty or 0.0) + float(payload.required_qty)
+        prep = float(matching_req.prepared_qty or 0.0)
+        req_q = float(matching_req.required_qty)
+        if prep >= req_q:
+            matching_req.manufacturing_status = "Completed"
+        elif prep > 0:
+            matching_req.manufacturing_status = "In Progress"
+        else:
+            matching_req.manufacturing_status = "Pending"
+        target_record = matching_req
+    else:
+        target_record = models.ProductionMaterialRequirement(
+            id=str(uuid.uuid4()),
+            production_order_id=po.id,
+            material_id=payload.material_id or "",
+            material_name=name,
+            specification=spec,
+            material_description=desc,
+            required_qty=float(payload.required_qty),
+            prepared_qty=0.0,
+            reserved_qty=0.0,
+            deducted_qty=0.0,
+            unit=unit,
+            status="Reserved",
+            manufacturing_status="Pending",
+            created_at=now_ms
+        )
+        db.add(target_record)
+
+    po.updated_at = now_ms
+    db.commit()
+
+    all_order_reqs = db.query(models.ProductionMaterialRequirement).filter(
+        models.ProductionMaterialRequirement.production_order_id == order_id
+    ).all()
+    grouped = group_production_requirements(all_order_reqs)
+
+    out = None
+    for g in grouped:
+        g_key = material_utils.get_material_identity_key(g.material_name, g.specification, g.unit)
+        if g_key == target_key or g.id == target_record.id:
+            out = g
+            break
+    if not out:
+        out = grouped[0] if grouped else schemas.ProductionMaterialRequirementOut.model_validate(target_record)
+
+    try:
+        broadcast_event("material_progress_updated", {
+            "production_order_id": order_id,
+            "production_number": po.production_number,
+            "material_id": out.id,
+            "material_name": out.material_name,
+            "specification": out.specification,
+            "required_qty": out.required_qty,
+            "prepared_qty": out.prepared_qty,
+            "remaining_qty": max(0.0, float(out.required_qty or 0.0) - float(out.prepared_qty or 0.0)),
+            "manufacturing_status": out.manufacturing_status
+        })
+        broadcast_event("production_order_updated", {
+            "id": po.id,
+            "production_number": po.production_number,
+            "status": po.status,
+            "current_stage": po.current_stage
+        })
+        broadcast_event("production_materials_updated", {
+            "production_order_id": order_id,
+            "production_number": po.production_number
+        })
+    except Exception:
+        pass
+
+    return out
+
+
+@router.put("/orders/{order_id}/materials/{material_id}", response_model=schemas.ProductionMaterialRequirementOut)
+def update_order_material(
+    order_id: str,
+    material_id: str,
+    payload: schemas.OrderMaterialUpdate,
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(RoleChecker(["admin"]))
+):
+    """
+    Admin updates an existing material requirement inside a production order.
+    - Validates order state (finalized orders cannot be modified).
+    - Validates required_qty >= prepared_qty.
+    - Prepared quantity is preserved and never reset.
+    - Recalculates remaining and manufacturing_status.
+    - Broadcasts WebSocket sync.
+    """
+    po = db.query(models.ProductionOrder).filter(models.ProductionOrder.id == order_id).first()
+    if not po:
+        raise HTTPException(status_code=404, detail="Production order not found")
+
+    if po.status in FINALIZED_ORDER_STATUSES:
+        raise HTTPException(status_code=400, detail="This production order is finalized and cannot be modified.")
+
+    all_order_reqs = db.query(models.ProductionMaterialRequirement).filter(
+        models.ProductionMaterialRequirement.production_order_id == order_id
+    ).all()
+
+    target_req = None
+    for r in all_order_reqs:
+        if r.id == material_id or r.material_id == material_id:
+            target_req = r
+            break
+
+    if not target_req:
+        raise HTTPException(status_code=404, detail="Material requirement not found for this order")
+
+    t_name = (target_req.material_name or "").strip()
+    t_spec = (target_req.specification or "").strip()
+    if not t_spec and target_req.material_description:
+        _, p_s = material_utils.parse_material_desc(target_req.material_description)
+        t_spec = p_s
+    t_key = material_utils.get_material_identity_key(t_name, t_spec, target_req.unit or "Pcs")
+
+    group_reqs = []
+    for r in all_order_reqs:
+        r_spec = (r.specification or "").strip()
+        r_name = (r.material_name or "").strip()
+        if not r_spec and r.material_description:
+            _, p_s = material_utils.parse_material_desc(r.material_description)
+            r_spec = p_s
+        r_key = material_utils.get_material_identity_key(r_name, r_spec, r.unit or "Pcs")
+        if r_key == t_key or r.id == material_id:
+            group_reqs.append(r)
+
+    total_prepared = sum(float(r.prepared_qty or 0.0) for r in group_reqs)
+
+    # SAFETY CHECK: required_qty cannot be less than already prepared quantity
+    if payload.required_qty is not None:
+        new_req_qty = float(payload.required_qty)
+        if new_req_qty < total_prepared:
+            raise HTTPException(
+                status_code=400,
+                detail="Required quantity cannot be less than the already prepared quantity."
+            )
+
+        if len(group_reqs) == 1:
+            group_reqs[0].required_qty = new_req_qty
+        else:
+            other_qty = sum(float(r.required_qty or 0.0) for r in group_reqs if r.id != target_req.id)
+            target_req.required_qty = max(0.0, new_req_qty - other_qty)
+
+    for r in group_reqs:
+        if payload.material_name is not None and payload.material_name.strip():
+            r.material_name = payload.material_name.strip()
+        if payload.specification is not None:
+            r.specification = payload.specification.strip()
+        if payload.unit is not None and payload.unit.strip():
+            r.unit = payload.unit.strip()
+        if payload.material_description is not None:
+            r.material_description = payload.material_description.strip()
+
+        r_req = float(r.required_qty or 0.0)
+        r_prep = float(r.prepared_qty or 0.0)
+        if r_prep >= r_req:
+            r.manufacturing_status = "Completed"
+        elif r_prep > 0:
+            r.manufacturing_status = "In Progress"
+        else:
+            r.manufacturing_status = "Pending"
+
+    now_ms = int(time.time() * 1000)
+    po.updated_at = now_ms
+    db.commit()
+
+    all_order_reqs = db.query(models.ProductionMaterialRequirement).filter(
+        models.ProductionMaterialRequirement.production_order_id == order_id
+    ).all()
+    grouped = group_production_requirements(all_order_reqs)
+
+    new_name = (group_reqs[0].material_name or "").strip()
+    new_spec = (group_reqs[0].specification or "").strip()
+    new_unit = group_reqs[0].unit or "Pcs"
+    new_key = material_utils.get_material_identity_key(new_name, new_spec, new_unit)
+
+    out = None
+    for g in grouped:
+        g_key = material_utils.get_material_identity_key(g.material_name, g.specification, g.unit)
+        if g_key == new_key or g.id == material_id:
+            out = g
+            break
+    if not out:
+        out = grouped[0] if grouped else schemas.ProductionMaterialRequirementOut.model_validate(group_reqs[0])
+
+    try:
+        broadcast_event("material_progress_updated", {
+            "production_order_id": order_id,
+            "production_number": po.production_number,
+            "material_id": out.id,
+            "material_name": out.material_name,
+            "specification": out.specification,
+            "required_qty": out.required_qty,
+            "prepared_qty": out.prepared_qty,
+            "remaining_qty": max(0.0, float(out.required_qty or 0.0) - float(out.prepared_qty or 0.0)),
+            "manufacturing_status": out.manufacturing_status
+        })
+        broadcast_event("production_order_updated", {
+            "id": po.id,
+            "production_number": po.production_number,
+            "status": po.status,
+            "current_stage": po.current_stage
+        })
+        broadcast_event("production_materials_updated", {
+            "production_order_id": order_id,
+            "production_number": po.production_number
+        })
+    except Exception:
+        pass
+
+    return out
+
+
+@router.delete("/orders/{order_id}/materials/{material_id}")
+def delete_order_material(
+    order_id: str,
+    material_id: str,
+    db: Session = Depends(get_db),
+    current_user: CurrentUser = Depends(RoleChecker(["admin"]))
+):
+    """
+    Admin removes a material requirement from a production order.
+    - Validates order state (finalized orders cannot be modified).
+    - SAFETY: If prepared_qty > 0, removal is strictly BLOCKED.
+    - If prepared_qty == 0, removes requirement records and releases reserved stock.
+    - Broadcasts WebSocket sync.
+    """
+    po = db.query(models.ProductionOrder).filter(models.ProductionOrder.id == order_id).first()
+    if not po:
+        raise HTTPException(status_code=404, detail="Production order not found")
+
+    if po.status in FINALIZED_ORDER_STATUSES:
+        raise HTTPException(status_code=400, detail="This production order is finalized and cannot be modified.")
+
+    all_order_reqs = db.query(models.ProductionMaterialRequirement).filter(
+        models.ProductionMaterialRequirement.production_order_id == order_id
+    ).all()
+
+    target_req = None
+    for r in all_order_reqs:
+        if r.id == material_id or r.material_id == material_id:
+            target_req = r
+            break
+
+    if not target_req:
+        raise HTTPException(status_code=404, detail="Material requirement not found for this order")
+
+    t_name = (target_req.material_name or "").strip()
+    t_spec = (target_req.specification or "").strip()
+    if not t_spec and target_req.material_description:
+        _, p_s = material_utils.parse_material_desc(target_req.material_description)
+        t_spec = p_s
+    t_key = material_utils.get_material_identity_key(t_name, t_spec, target_req.unit or "Pcs")
+
+    group_reqs = []
+    for r in all_order_reqs:
+        r_spec = (r.specification or "").strip()
+        r_name = (r.material_name or "").strip()
+        if not r_spec and r.material_description:
+            _, p_s = material_utils.parse_material_desc(r.material_description)
+            r_spec = p_s
+        r_key = material_utils.get_material_identity_key(r_name, r_spec, r.unit or "Pcs")
+        if r_key == t_key or r.id == material_id:
+            group_reqs.append(r)
+
+    total_prepared = sum(float(r.prepared_qty or 0.0) for r in group_reqs)
+
+    # SAFETY CHECK: prepared_qty > 0 cannot be removed
+    if total_prepared > 0:
+        raise HTTPException(
+            status_code=400,
+            detail="This material already has production progress and cannot be removed."
+        )
+
+    now_ms = int(time.time() * 1000)
+    for r in group_reqs:
+        if r.reserved_qty > 0 and r.material_id:
+            mat = db.query(models.RawMaterial).filter(models.RawMaterial.id == r.material_id).first()
+            if mat:
+                mat.reserved_stock = max(0.0, float(mat.reserved_stock or 0.0) - float(r.reserved_qty))
+        db.delete(r)
+
+    po.updated_at = now_ms
+    db.commit()
+
+    try:
+        broadcast_event("production_order_updated", {
+            "id": po.id,
+            "production_number": po.production_number,
+            "status": po.status,
+            "current_stage": po.current_stage
+        })
+        broadcast_event("production_materials_updated", {
+            "production_order_id": order_id,
+            "production_number": po.production_number
+        })
+    except Exception:
+        pass
+
+    return {"message": "Material requirement removed successfully", "material_id": material_id}
+
 
 @router.post("/orders/{order_id}/materials/{material_id}/progress", response_model=schemas.ProductionMaterialRequirementOut)
 def update_material_progress(
